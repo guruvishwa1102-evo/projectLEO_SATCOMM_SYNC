@@ -1,0 +1,19 @@
+# Python virtual environment & cache
+.venv/
+__pycache__/
+*.py[cod]
+
+# Compiled C binaries
+c_src/*.exe
+c_src/*.out
+*.o
+
+# Auto-downloaded / regenerated data files (scripts recreate these)
+data/*.wav
+data/*.tle
+data/*.csv
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
