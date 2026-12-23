@@ -1,0 +1,265 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{hyperref}
+
+\begin{document}
+
+\title{Design and Fixed-Point Verification of a GNSS-Denied Multi-Lag Acquisition and Adaptive 3-State EKF Carrier-Tracking Receiver for LEO Satellite Links}
+
+\author{\IEEEauthorblockN{Guruvishwa G}
+\IEEEauthorblockA{Department of Electronics and Communication Engineering\\
+Sri Krishna College of Engineering and Technology (SKCET)\\
+Coimbatore, Tamil Nadu, India}}
+
+\maketitle
+
+\begin{abstract}
+Low Earth Orbit (LEO) satellite communications experience severe Doppler frequency offsets and rapid Doppler rates that break terrestrial carrier-tracking loops, while standard Global Navigation Satellite System (GNSS)-aided pre-compensation fails during cold starts, urban shadowing, and contested jamming scenarios. This paper presents the end-to-end design, fixed-point embedded port, and real orbital telemetry validation of a GNSS-denied baseband carrier synchronisation receiver. The proposed architecture cascades a blind Multi-Lag Mengali--Morelli (M\&M) differential frequency estimator with an Adaptive 3-State Extended Kalman Filter (EKF) incorporating Joseph-form covariance updates and hysteresis-gated inertial coasting. Driven by real SGP4 orbital kinematics for the International Space Station (ISS) over Coimbatore, India, Stage~1 suppresses a $+45.01\text{ kHz}$ S-band cold-start offset to $10.37\text{ Hz}$ RMSE at $6\text{ dB}$ SNR (within $0.83\text{ Hz}$ of the Cram\'er--Rao Lower Bound), while Stage~2 matches the theoretical uncoded QPSK bit error rate (BER) floor from $6\text{ dB}$ to $12\text{ dB}$ across a $150\text{ ms}$ deep blockage where a fixed-bandwidth 3rd-order Phase-Locked Loop (PLL) fails ($\text{BER} \approx 0.50$). A pure-integer C99 fixed-point implementation utilizing Q12 I/Q arithmetic, a 4~KB Q15 lookup table, and 16-iteration CORDIC achieves $1.211^\circ$ RMS phase error ($+0.041^\circ$ quantization penalty versus \texttt{float64}) at $0.343\text{ }\mu\text{s/sample}$ ($730\times$ real-time margin). Finally, validation on a real 145~MHz VHF capture of FUNcube-1 (AO-73) demonstrates that joint orbital-and-oscillator process noise modeling achieves $9.70\text{ dB}$ I/Q lock ratio and $37.59\%$ RMS EVM, outperforming a fixed 3rd-order PLL by $+2.53\text{ dB}$.
+\end{abstract}
+
+\begin{IEEEkeywords}
+LEO satellite communications, Non-Terrestrial Networks (NTN), GNSS-denied acquisition, Mengali--Morelli estimator, Adaptive Extended Kalman Filter, fixed-point DSP, CORDIC, FUNcube-1 (AO-73).
+\end{IEEEkeywords}
+
+\section{Introduction}
+Modern satellite broadband constellations and 3GPP Release-17/18 Non-Terrestrial Networks (NTN) deploy spacecraft in Low Earth Orbit (400--1,200~km altitude) to reduce propagation delay and link loss relative to geostationary (GEO) systems \cite{3gpp38811}. However, orbital velocities near $7.66\text{ km/s}$ introduce two coupled carrier-synchronisation hazards: multi-kilohertz horizon Doppler shifts that exceed typical subcarrier spacings and rapid zenith frequency acceleration that induces sustained phase error in conventional tracking loops.
+
+Commercial Direct-to-Cell user equipment commonly mitigates these dynamics via GNSS-assisted Doppler pre-compensation, combining receiver location with broadcast satellite ephemerides. When GNSS signals are unavailable---during cold starts, inside urban canyons, on cost-constrained IoT terminals lacking a GNSS chipset, or under electronic jamming and spoofing---the baseband receiver must acquire and track the carrier blindly.
+
+Classical terrestrial loops are ill-suited to this regime. A 2nd-order PLL exhibits a steady-state phase lag inversely proportional to the square of its loop noise bandwidth ($\theta_{\text{lag}} \propto \dot{f}_d / B_L^2$); widening $B_L$ admits excessive thermal noise at low handheld SNRs, collapsing link reliability. While a fixed-bandwidth 3rd-order PLL eliminates steady-state ramp error under clear-sky conditions, its static gains flood the frequency and acceleration integrators with noise during brief urban or foliage blockages (100--300~ms), causing irreversible $90^\circ$ QPSK cycle slips.
+
+To address these limitations, this work contributes:
+\begin{enumerate}
+    \item A physically grounded SGP4 orbital channel simulator quantifying S-band and Ka-band worst-case LEO dynamics over Coimbatore, India ($11.0168^\circ\text{ N}, 76.9558^\circ\text{ E}$).
+    \item A GNSS-denied two-stage baseband receiver pairing a Cram\'er--Rao Lower Bound (CRLB)-optimal Multi-Lag M\&M coarse estimator with an Adaptive 3-State EKF capable of chatter-free inertial coasting during $150\text{ ms}$ signal blockages.
+    \item A bare-metal C99 \texttt{float32} port and a zero-FPU, pure-integer fixed-point C99 implementation (Q-format arithmetic, ROM sin/cos LUT, and 16-iteration CORDIC) with exact quantization loss, covariance underflow mitigation, and real-time latency characterization.
+    \item End-to-end validation on real orbital RF telemetry from the FUNcube-1 (AO-73) CubeSat, highlighting the necessity of joint orbital-and-oscillator process noise modeling ($Q = Q_{\text{orbit}} + Q_{\text{osc}}$) on real space hardware.
+\end{enumerate}
+
+\section{Orbital Kinematics and Signal Model}
+Two-Line Element (TLE) orbital parameters for the ISS (NORAD~25544) are propagated via SGP4 relative to a ground station in Coimbatore ($411\text{ m}$ elevation) over a 7-day search window to extract peak-elevation passes. Range-rate vectors $\dot{\rho}(t)$ yield instantaneous Doppler shift $f_d(t) = -(\dot{\rho}(t)/c) f_c$, interpolated via cubic splines to preserve continuous Doppler rate $\dot{f}_d(t)$ and jerk $\ddot{f}_d(t)$.
+
+On a high-elevation ($86.63^\circ$) ISS pass, S-band ($2\text{ GHz}$) links experience $\pm 45.44\text{ kHz}$ horizon offsets and a peak zenith ramp of $-818.5\text{ Hz/s}$, scaling tenfold at Ka-band ($20\text{ GHz}$) to $\pm 454.42\text{ kHz}$ and $-8,183.4\text{ Hz/s}$. The subsequent weekly pass frozen for Monte Carlo and embedded C benchmarking exhibits a $+45.01\text{ kHz}$ ($45,010.90\text{ Hz}$) horizon cold start and $-744.0\text{ Hz/s}$ zenith acceleration.
+
+Discrete baseband carrier phase is accumulated strictly by cumulative numerical integration rather than naive instantaneous multiplication:
+\begin{equation}
+    \phi[n] = 2\pi T_s \sum_{k=0}^{n} f_d[k] + \phi_0,
+\end{equation}
+producing received QPSK baseband samples $r[n] = s[n]e^{j\phi[n]} + w[n]$, where $w[n] \sim \mathcal{CN}(0, \sigma_w^2)$ and $\sigma_w^2 = 1/\text{SNR}$. Even with zero initial frequency error at zenith, the $-818.5\text{ Hz/s}$ quadratic phase ramp rotates an uncompensated QPSK symbol past its $45^\circ$ decision boundary in $17.5\text{ ms}$ ($\text{BER} = 0.3926$), while uncompensated horizon reception yields complete failure ($\text{BER} = 0.5024$).
+
+\section{Two-Stage Receiver Architecture}
+
+\subsection{Stage 1: Blind Multi-Lag M\&M Coarse Acquisition}
+During a short known preamble of $N = 256$ symbols sampled at $F_s = 200\text{ kHz}$ ($1.28\text{ ms}$ burst, $\pm 100\text{ kHz}$ unambiguous capture range), modulation is stripped via $z[n] = r[n]s^*[n]$. Sample autocorrelations are evaluated across lags $m \in \{1, \dots, M\}$ with $M = N/2 = 128$:
+\begin{equation}
+    R(m) = \frac{1}{N - m}\sum_{n=m}^{N-1} z[n]\,z^*[n - m].
+\end{equation}
+Whereas single-lag estimation ($m=1$) suffers severe noise amplification and direct large-lag angles suffer $2\pi$ wrapping, the Mengali--Morelli (M\&M) estimator extracts phase increments between adjacent lags \cite{mengali1997}:
+\begin{equation}
+    \hat{f}_{\text{coarse}} = \frac{F_s}{2\pi}\sum_{m=1}^{M} w(m)\,\arg\!\left(R(m)\,R^*(m-1)\right),
+\end{equation}
+using the variance-minimizing weights
+\begin{equation}
+    w(m) = \frac{3\left[(N-m)(N-m+1) - M(N-M)\right]}{M(4M^2 - 6MN + 3N^2 - 1)}.
+\end{equation}
+Estimator efficiency is benchmarked against the theoretical Cram\'er--Rao Lower Bound for an unmodulated tone in complex AWGN \cite{kay1993}:
+\begin{equation}
+    \text{RMSE}_{\text{CRLB}}(f) = \sqrt{\frac{3 F_s^2}{2\pi^2 \cdot \text{SNR} \cdot N(N^2 - 1)}}.
+\end{equation}
+
+\subsection{Stage 2: Adaptive 3-State Extended Kalman Filter}
+After stripping $\hat{f}_{\text{coarse}}$, Stage~2 tracks the residual frequency, phase, and orbital acceleration at $F_{s,\text{trk}} = 4\text{ kHz}$ ($T_s = 250\text{ }\mu\text{s}$) using the kinematic state vector $\mathbf{x}_k = [\phi_k,\; \omega_k,\; \dot{\omega}_k]^T$:
+\begin{equation}
+    \mathbf{x}_{k|k-1} = \mathbf{F}\mathbf{x}_{k-1}, \qquad
+    \mathbf{F} = \begin{bmatrix}
+        1 & T_s & \frac{1}{2}T_s^2 \\
+        0 & 1   & T_s \\
+        0 & 0   & 1
+    \end{bmatrix}.
+\end{equation}
+Process noise is formulated as $\mathbf{Q} = \mathbf{Q}_{\text{orbit}}(S_j) + \mathbf{Q}_{\text{osc}}(S_f)$, capturing continuous white-noise orbital jerk ($S_j$) alongside real local-oscillator frequency wander ($S_f$):
+\begin{equation}
+    \mathbf{Q}_{\text{orbit}} = S_j
+    \begin{bmatrix}
+        \frac{T_s^5}{20} & \frac{T_s^4}{8} & \frac{T_s^3}{6} \\
+        \frac{T_s^4}{8}  & \frac{T_s^3}{3} & \frac{T_s^2}{2} \\
+        \frac{T_s^3}{6}  & \frac{T_s^2}{2} & T_s
+    \end{bmatrix},\quad
+    \mathbf{Q}_{\text{osc}} = S_f
+    \begin{bmatrix}
+        \frac{T_s^3}{3} & \frac{T_s^2}{2} & 0 \\
+        \frac{T_s^2}{2} & T_s             & 0 \\
+        0               & 0               & 0
+    \end{bmatrix}.
+\end{equation}
+
+At each step, incoming symbol $r_k$ is derotated by $e^{-j\hat{\phi}_{k|k-1}}$ and passed to a data-aided (preamble) or decision-directed (payload) phase discriminator generating innovation $\nu_k$. To survive deep blockages without corrupting $\dot{\omega}_k$, an exponentially weighted power detector ($\alpha = 0.04$) estimates live $\widehat{\text{SNR}}_k$ relative to a preamble reference $\text{SNR}_{\text{ref}}$ with hysteresis ($<0.30\,\text{SNR}_{\text{ref}}$ enters fade; $>0.60\,\text{SNR}_{\text{ref}}$ exits fade). During clear reception, measurement variance adapts to live SNR (including QPSK squaring loss in decision-directed mode); during fades, $R_k \to 10^6$ drives Kalman gain $\mathbf{K}_k \to \mathbf{0}$, allowing pure inertial coasting on the learned Doppler rate. Covariance is updated in symmetric Joseph form to prevent loss of positive-definiteness:
+\begin{equation}
+    \mathbf{P}_k = (\mathbf{I} - \mathbf{K}_k \mathbf{H})\mathbf{P}_{k|k-1}(\mathbf{I} - \mathbf{K}_k \mathbf{H})^T + \mathbf{K}_k R_k \mathbf{K}_k^T,
+\end{equation}
+with $\mathbf{H} = [1,\; 0,\; 0]$.
+
+\section{Pure-Integer Fixed-Point C Implementation}
+To evaluate deployability on low-power baseband DSPs and ASICs without floating-point hardware, the full two-stage receiver was ported to dependency-free C99 in both \texttt{float32} (\texttt{receiver\_f32.c}) and pure-integer fixed-point (\texttt{receiver\_fxp.c}), compiled under MinGW GCC~6.3.0 (\texttt{-std=c99 -O2}).
+
+In \texttt{receiver\_fxp.c}, all runtime floating-point instructions and \texttt{<math.h>} transcendental calls are eliminated:
+\begin{itemize}
+    \item \textbf{I/Q Quantization:} Baseband inputs are quantized to 16-bit signed \texttt{Q12} integers (dynamic range $\pm 8.0$, preventing clipping on noisy $6\text{ dB}$ peaks).
+    \item \textbf{Carrier NCO:} Complex derotation uses a precomputed 1,024-entry \texttt{Q15} sine/cosine ROM table (4~KB total).
+    \item \textbf{CORDIC Discriminator:} All \texttt{atan2} operations in both M\&M lag differencing and the EKF phase detector execute a 16-iteration shift-and-add CORDIC vectoring loop \cite{volder1959} outputting \texttt{Q24} radians.
+    \item \textbf{Fade Coasting:} Fade epochs explicitly bypass the Kalman gain division ($\mathbf{x}_k = \mathbf{x}_{k|k-1}$, $\mathbf{P}_k = \mathbf{P}_{k|k-1}$), eliminating overflow risk from large $R_k$.
+\end{itemize}
+
+\subsection{Covariance Scaling and Underflow Mitigation}
+Raw EKF covariance entries span 24 orders of magnitude ($P_{22} \approx 8.9\times 10^7$ versus $Q_{00} \approx 2.4\times 10^{-17}$), prohibiting naive fixed-point mapping. An initial \texttt{Q34} design scaling states as $[\phi,\; \omega/10^3,\; \dot{\omega}/10^4]^T$ suffered severe integer underflow: because $K_2$ shrank to $\approx 400$ in \texttt{Q22}, computing $(K_i K_j) \gg 22$ zeroed the $+K_2^2 R_k$ floor in the Joseph update, collapsing $P_{22}$ and causing complete loss of lock ($\text{BER} = 0.49940$, $\text{RMS phase} = 103.822^\circ$). Rescaling states to $\tilde{\mathbf{x}} = [\phi,\; \omega/10^2,\; \dot{\omega}/10^3]^T$ in \texttt{Q32} covariance format, re-ordering the Joseph product to multiply $K_i R_k$ \emph{prior} to $K_j$, and introducing unbiased half-LSB rounding (\texttt{rshift22}) eliminated the underflow completely.
+
+\section{Experimental Results and Real-Space Validation}
+
+\subsection{Phase 2A/2B: Loop Comparison Under Zenith Dynamics}
+Under clear-sky zenith tracking ($35\text{ Hz}$ loop bandwidth, $15\text{ dB}$ SNR, $-818.5\text{ Hz/s}$ ramp), a 2nd-order PLL exhibits a $-68^\circ$ steady-state lag ($\text{BER} = 0.5034$), whereas a 3rd-order PLL achieves $0.0000$ BER and accurately identifies $-818.3\text{ Hz/s}$. Widening the 2nd-order PLL to $60\text{ Hz}$ fails once SNR drops to $4\text{ dB}$ ($\text{BER} = 0.4987$). Introducing a $150\text{ ms}$ blockage at $6\text{ dB}$ SNR ($+30\text{ Hz}$ initial offset) causes the fixed 3rd-order PLL to cycle-slip ($\text{BER} = 0.4974$), whereas the Adaptive EKF coasts smoothly to $\text{BER} = 0.02476$ (against an ideal synchronous reference of $0.02452$).
+
+\subsection{Phase 2C: Blind Coarse Acquisition vs. CRLB}
+Table~\ref{tab:crlb} and Fig.~\ref{fig:crlb} report 200-trial Monte Carlo results for a GNSS-denied $+45.01\text{ kHz}$ ISS horizon cold start ($N = 256$, $F_s = 200\text{ kHz}$). At $6\text{ dB}$ SNR, Multi-Lag M\&M cuts RMSE by $35\times$ compared to single-lag autocorrelation ($10.37\text{ Hz}$ vs.\ $363.28\text{ Hz}$), placing 100\% of trials within the $\pm 30\text{ Hz}$ EKF handoff window and remaining below $30\text{ Hz}$ even at $-4\text{ dB}$ SNR. Minor dips slightly below the asymptotic CRLB reflect $\pm 5\%$ finite-sample Monte Carlo variance over 200 trials.
+
+\begin{table}[t]
+\centering
+\caption{Blind Acquisition RMSE vs.\ CRLB ($+45.01\text{ kHz}$ Cold Start, $N=256$)}
+\label{tab:crlb}
+\begin{tabular}{cccc}
+\toprule
+SNR (dB) & Lag-1 RMSE (Hz) & Multi-Lag M\&M (Hz) & CRLB Floor (Hz) \\
+\midrule
+$-4.0$ & 3689.91 & \textbf{29.41} & 30.17 \\
+$-2.0$ & 2386.04 & \textbf{25.96} & 23.96 \\
+$0.0$  & 1512.86 & \textbf{18.76} & 19.04 \\
+$2.0$  & 982.53  & \textbf{15.80} & 15.12 \\
+$4.0$  & 548.23  & \textbf{12.59} & 12.01 \\
+$6.0$  & 363.28  & \textbf{10.37} & 9.54  \\
+$8.0$  & 258.26  & \textbf{7.95}  & 7.58  \\
+$10.0$ & 138.40  & \textbf{6.37}  & 6.02  \\
+$12.0$ & 97.89   & \textbf{5.13}  & 4.78  \\
+$15.0$ & 48.75   & \textbf{3.34}  & 3.39  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{results/phase2_coarse_acq_crlb.png}
+    \caption{Stage~1 blind acquisition RMSE against the theoretical CRLB across $-4$ to $15\text{ dB}$ SNR (left) and residual error histogram at $6\text{ dB}$ SNR (right).}
+    \label{fig:crlb}
+\end{figure}
+
+\subsection{Phase 2D: End-to-End Post-Fade BER Ablation}
+Connecting Stage~1 directly into Stage~2 (30 trials/SNR across $0$--$12\text{ dB}$, $+45.01\text{ kHz}$ cold start, $-744.0\text{ Hz/s}$ ramp, $150\text{ ms}$ blockage at $0.50$--$0.65\text{ s}$) yields the post-fade BER sweep in Table~\ref{tab:ber} and Fig.~\ref{fig:ber}, compared against theoretical uncoded QPSK BER $P_b = \frac{1}{2}\operatorname{erfc}(\sqrt{\text{SNR}/2})$. From $6$ to $12\text{ dB}$, \texttt{M\&M + Adaptive EKF} closely overlays the theoretical floor ($0.02309$ vs.\ $0.02301$ at $6\text{ dB}$; $0.00004$ vs.\ $0.00003$ at $12\text{ dB}$), while \texttt{M\&M + Fixed 3rd-PLL} fails at all SNRs. At $0$--$4\text{ dB}$, blind decision-directed QPSK quadrant errors induce occasional cycle slips on a subset of trials, motivating periodic pilot insertion (e.g., 5G DMRS) for deep low-SNR operation.
+
+\begin{table}[t]
+\centering
+\caption{End-to-End Post-Fade BER Ablation ($t \ge 0.68\text{ s}$, 30 Trials/SNR)}
+\label{tab:ber}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{cccccc}
+\toprule
+SNR & Theory & Lag1+EKF & M\&M+PLL & \textbf{M\&M+EKF} & Mean $|f_{\text{res}}|$ \\
+(dB) & BER & BER & BER & \textbf{BER} & (Hz) \\
+\midrule
+0.0  & 0.15866 & 0.48580 & 0.50338 & \textbf{0.41425} & 18.42 \\
+2.0  & 0.10403 & 0.30760 & 0.49289 & \textbf{0.23156} & 12.31 \\
+4.0  & 0.05650 & 0.10683 & 0.51566 & \textbf{0.09549} & 9.39  \\
+6.0  & 0.02301 & 0.02344 & 0.57480 & \textbf{0.02309} & 5.91  \\
+8.0  & 0.00600 & 0.00611 & 0.44624 & \textbf{0.00578} & 4.06  \\
+10.0 & 0.00078 & 0.00091 & 0.49385 & \textbf{0.00080} & 4.38  \\
+12.0 & 0.00003 & 0.00004 & 0.49828 & \textbf{0.00004} & 4.67  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{results/phase2_full_receiver_ber.png}
+    \caption{Full-receiver ablation from $+45.01\text{ kHz}$ blind cold start: (A)~6~dB handoff tracking, (B)~phase error across the 150~ms blockage, (C)~post-fade BER vs.\ SNR, and (D)~recovered post-fade QPSK constellation.}
+    \label{fig:ber}
+\end{figure}
+
+\subsection{Phase 3: Embedded C Precision and Latency}
+All three precision tiers were evaluated on identical deterministic $6\text{ dB}$ CSV golden vectors ($45,010.90\text{ Hz}$ true shift, $3,360$ post-fade bits). As summarized in Table~\ref{tab:fxp}, the pure-integer fixed-point C port introduces only $+0.041^\circ$ RMS phase degradation relative to 64-bit Python ($0.7484^\circ$ peak drift) while accelerating EKF execution by $25.6\%$ over \texttt{float32} ($0.343\text{ }\mu\text{s/sample}$ vs.\ $0.461\text{ }\mu\text{s/sample}$), delivering a $730\times$ real-time margin against the $250\text{ }\mu\text{s}$ sample period.
+
+\begin{table}[t]
+\centering
+\caption{Precision and Real-Time Benchmark ($6\text{ dB}$ Golden Vector)}
+\label{tab:fxp}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccc}
+\toprule
+Metric & Python \texttt{f64} & C \texttt{f32} & \textbf{C Fixed-Point} \\
+\midrule
+M\&M Estimate (Hz)     & 44994.78 & 44994.77 & \textbf{44994.55} \\
+Post-Fade BER          & 0.02054  & 0.02054  & \textbf{0.02024}  \\
+RMS Phase Error (deg)  & 1.170    & 1.156    & \textbf{1.211}    \\
+Max Drift vs.\ Py (deg)& 0.0000   & 0.0979   & \textbf{0.7484}   \\
+M\&M Burst Latency     & ---      & 86.45 $\mu$s & \textbf{89.40 $\mu$s} \\
+EKF Latency / Sample   & ---      & 0.461 $\mu$s & \textbf{0.343 $\mu$s} \\
+Real-Time Margin       & ---      & $542\times$  & \textbf{$730\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Phase 4A: Real Orbital Telemetry Validation (AO-73)}
+To verify robustness beyond synthetic AWGN, the receiver was tested on a real 145~MHz VHF USB ground-station recording of FUNcube-1 (AO-73, NORAD~39444; $F_s = 48\text{ kHz}$, $5.58\text{ s}$, 1,200~baud BPSK) \cite{estevez_ao73}. A real-signal front end applies Hilbert analytic I/Q conversion, 300--3,500~Hz bandpass filtering, blind squared-carrier FFT acquisition (locking cleanly to $1,103.88\text{ Hz}$), and carrier-independent Gardner symbol timing recovery \cite{gardner1986} ($6,705$ symbols), followed by a $150\text{ ms}$ mid-pass fade stress test.
+
+Table~\ref{tab:ao73} and Fig.~\ref{fig:ao73} trace three systematic tuning insights on real space hardware: (i)~reusing S-band acceleration priors ($200\text{ Hz/s}$) during 100\% blind VHF startup triggers acceleration runaway ($-95\text{ Hz/s}$, $-0.07\text{ dB}$ I/Q lock); (ii)~band-matched VHF priors with a physical $\pm 45\text{ Hz/s}$ rate clamp lock the downward $\approx -10\text{ Hz/s}$ orbital ramp, yet $\mathbf{Q}_{\text{orbit}}$ alone leaves the loop too narrow ($\approx 0.7\text{ Hz}$) to follow a real $\approx 3$--$4\text{ Hz}$ CubeSat/receiver oscillator wobble ($3.23\text{ dB}$); (iii)~incorporating joint $\mathbf{Q} = \mathbf{Q}_{\text{orbit}} + \mathbf{Q}_{\text{osc}}$ ($S_j = 50.0$, $S_f = 15,000.0$) tracks both orbital acceleration and real oscillator wander simultaneously, achieving $9.70\text{ dB}$ I/Q lock ratio and $37.59\%$ RMS EVM---a $+2.53\text{ dB}$ improvement over a fixed 3rd-order PLL ($7.17\text{ dB}$, $47.08\%$ EVM).
+
+\begin{table}[t]
+\centering
+\caption{Real Space Telemetry Results: FUNcube-1 (AO-73, 145 MHz)}
+\label{tab:ao73}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcc}
+\toprule
+Tracker Configuration & I/Q Ratio (dB) & RMS EVM (\%) \\
+\midrule
+Raw Uncompensated Capture        & 0.06  & 86.06 \\
+Fixed 3rd-Order PLL ($25\text{ Hz}$) & 7.17  & 47.08 \\
+EKF (S-Band Priors, Untuned)     & $-0.07$ & 86.81 \\
+EKF (VHF Clamp, $\mathbf{Q}_{\text{orbit}}$ Only) & 3.23  & 67.35 \\
+\textbf{EKF (VHF Clamp, $\mathbf{Q}_{\text{orbit}}+\mathbf{Q}_{\text{osc}}$)} & \textbf{9.70} & \textbf{37.59} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{results/phase4_real_ao73_validation.png}
+    \caption{Real AO-73 validation: (A)~145~MHz USB waterfall and blind $1,103.9\text{ Hz}$ acquisition, (B)~tracked residual Doppler and oscillator wobble through the 150~ms fade, (C)~raw BPSK ring, and (D)~locked BPSK constellation.}
+    \label{fig:ao73}
+\end{figure}
+
+\section{Conclusion and Future Work}
+This work demonstrated a complete GNSS-denied LEO carrier synchronisation pipeline from SGP4 orbital physics to pure-integer embedded C and live space telemetry. Multi-Lag M\&M acquisition eliminates the wide-range versus accuracy trade-off right at the CRLB, while the Adaptive 3-State EKF eliminates blockage-induced cycle slips and achieves $730\times$ real-time margin in fixed-point integer C with negligible quantization penalty ($+0.041^\circ$ RMS phase). Real AO-73 validation underscored the critical role of physical rate clamping and joint orbit-plus-oscillator process noise modeling on physical RF hardware. Future work includes translating the verified \texttt{receiver\_fxp.c} datapath into synthesizable Verilog RTL for ASIC physical design and integrating real-time RTL-SDR live pass reception.
+
+\begin{thebibliography}{6}
+\bibitem{3gpp38811}
+3GPP, ``Study on New Radio (NR) to support non-terrestrial networks,'' 3rd Generation Partnership Project (3GPP), Technical Report TR 38.811, 2020.
+
+\bibitem{mengali1997}
+U. Mengali and M. Morelli, ``Data-aided frequency estimation for burst digital transmission,'' \textit{IEEE Transactions on Communications}, vol. 45, no. 1, pp. 23--25, Jan. 1997.
+
+\bibitem{kay1993}
+S. M. Kay, \textit{Fundamentals of Statistical Signal Processing: Estimation Theory}. Englewood Cliffs, NJ, USA: Prentice-Hall, 1993.
+
+\bibitem{volder1959}
+J. E. Volder, ``The CORDIC trigonometric computing technique,'' \textit{IRE Transactions on Electronic Computers}, vol. EC-8, no. 3, pp. 330--334, Sept. 1959.
+
+\bibitem{gardner1986}
+F. M. Gardner, ``A BPSK/QPSK timing-error detector for sampled receivers,'' \textit{IEEE Transactions on Communications}, vol. 34, no. 5, pp. 423--429, May 1986.
+
+\bibitem{estevez_ao73}
+D. Est\'evez, ``satellite-recordings: Amateur satellite RF audio recordings (FUNcube-1 / AO-73),'' Open-Source Dataset, GitHub.
+\end{thebibliography}
+
+\end{document}
